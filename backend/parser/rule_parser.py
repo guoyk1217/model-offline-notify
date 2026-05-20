@@ -1,62 +1,150 @@
 import re
 import feedparser
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from bs4 import BeautifulSoup
 from backend.parser.base import BaseParser
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from email.utils import parsedate_to_datetime
 
 class BailianParser(BaseParser):
+    def __init__(self, only_recent: bool = False):
+        self.only_recent = only_recent
+
     def parse(self, content: str) -> List[Dict[str, Any]]:
         feed = feedparser.parse(content)
         results = []
-        
+        now = datetime.now(timezone.utc)
+        one_month_ago = now - timedelta(days=30)
+
         for entry in feed.entries:
             title = entry.get("title", "")
             description = entry.get("description", "")
-            
-            if "下线" in title or "下线" in description:
-                try:
-                    pub_time = parsedate_to_datetime(entry.get("published", ""))
-                except Exception:
-                    pub_time = datetime.now()
-                    
-                item = {
-                    "title": title,
-                    "source_url": entry.get("link", ""),
-                    "raw_content": description,
-                    "publish_time": pub_time,
-                    "models": self._extract_models(title + "\n" + description)
-                }
-                results.append(item)
-                
+            categories = entry.get("tags", [])
+            category_names = [cat.get("term", "") for cat in categories]
+
+            is_bailian = "百炼" in title or any("百炼" in c for c in category_names)
+            has_offline = "下线" in title or "下线" in description
+
+            if not (is_bailian and has_offline):
+                continue
+
+            try:
+                pub_time = parsedate_to_datetime(entry.get("published", ""))
+                if pub_time is None:
+                    pub_time = datetime.now(timezone.utc)
+            except Exception:
+                pub_time = datetime.now(timezone.utc)
+
+            if self.only_recent and pub_time < one_month_ago:
+                continue
+
+            item = {
+                "title": title,
+                "source_url": entry.get("link", ""),
+                "raw_content": description,
+                "publish_time": pub_time,
+                "models": self._extract_models(title + "\n" + description)
+            }
+            results.append(item)
+
         return results
 
     def _extract_models(self, text: str) -> List[Dict[str, str]]:
-        # This regex depends on the actual format of Bailian announcements.
-        # Here we provide a simple fallback or heuristic.
-        # Example: 'xxx模型将于2026年5月20日下线'
         models = []
-        # Pattern to match 'xxx模型' and 'yyyy-mm-dd' or 'yyyy年mm月dd日'
         soup = BeautifulSoup(text, 'html.parser')
         clean_text = soup.get_text()
-        
-        # Example naive extraction (can be improved with AI Parser later)
-        # Assuming the text contains something like "model-name模型将于..."
-        pattern = r"([a-zA-Z0-9_\-]+)模型.*?下线"
-        date_pattern = r"(\d{4}[年/-]\d{1,2}[月/-]\d{1,2}日?)"
-        
-        model_matches = re.finditer(pattern, clean_text)
-        date_match = re.search(date_pattern, clean_text)
-        offline_date = date_match.group(1) if date_match else "未知日期"
-        
-        for m in model_matches:
+
+        offline_date = self._extract_offline_date(clean_text)
+
+        model_names = self._extract_model_names_from_html(soup, clean_text)
+
+        for model_name in model_names:
             models.append({
-                "model_name": m.group(1),
+                "model_name": model_name,
                 "offline_date": offline_date
             })
-            
+
         return models
+
+    def _extract_offline_date(self, text: str) -> str:
+        patterns = [
+            (r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", lambda m: f"{m.group(1)}年{int(m.group(2))}月{int(m.group(3))}日"),
+            (r"(\d{4}-\d{1,2}-\d{1,2})", lambda m: m.group(1)),
+            (r"(\d{4}/\d{1,2}/\d{1,2})", lambda m: m.group(1)),
+        ]
+        for pattern, formatter in patterns:
+            match = re.search(pattern, text)
+            if match:
+                return formatter(match)
+        return "未知日期"
+
+    def _extract_model_names_from_html(self, soup: BeautifulSoup, clean_text: str) -> List[str]:
+        model_names = []
+
+        ul_tags = soup.find_all('ul')
+        for ul in ul_tags:
+            li_tags = ul.find_all('li')
+            for li in li_tags:
+                li_text = li.get_text(strip=True)
+                if not li_text:
+                    continue
+
+                extracted = self._extract_model_from_li_text(li_text)
+                model_names.extend(extracted)
+
+        if not model_names:
+            extracted = self._extract_model_from_text(clean_text)
+            model_names.extend(extracted)
+
+        return model_names
+
+    def _extract_model_from_li_text(self, text: str) -> List[str]:
+        models = []
+
+        if "：" in text:
+            parts = text.split("：", 1)
+            if len(parts) == 2:
+                content = parts[1]
+                individual_models = re.split(r"[，,、\s]+", content)
+                for m in individual_models:
+                    m = m.strip()
+                    if m and self._is_valid_model_name(m):
+                        models.append(m)
+                return models
+
+        text = text.strip()
+        if "系列" in text:
+            match = re.match(r"^(.+?)系列(?:快照|模型)?$", text)
+            if match:
+                base_name = match.group(1).strip()
+                if self._is_valid_model_name(base_name):
+                    models.append(f"{base_name}-latest")
+                return models
+
+        if self._is_valid_model_name(text):
+            models.append(text)
+
+        return models
+
+    def _extract_model_from_text(self, text: str) -> List[str]:
+        models = []
+        pattern = r"([a-zA-Z][a-zA-Z0-9_\-]*)(?:系列)?(?:快照|模型)?(?:将于|进行)?下线"
+        matches = re.finditer(pattern, text)
+        for m in matches:
+            model_name = m.group(1)
+            if self._is_valid_model_name(model_name):
+                models.append(model_name)
+        return models
+
+    def _is_valid_model_name(self, name: str) -> bool:
+        if not name or len(name) < 2:
+            return False
+        if not re.match(r'^[a-zA-Z][a-zA-Z0-9_\-]*$', name):
+            return False
+        excluded = {'模型', '系列', '快照', '下线', '通知', '公告', '将于', '进行', '处理', '推荐', '替换', '方案', '点击', '查看'}
+        if name in excluded:
+            return False
+        return True
 
 class DoubaoParser(BaseParser):
     def parse(self, content: str) -> List[Dict[str, Any]]:
