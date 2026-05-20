@@ -1,0 +1,8 @@
+node_modules
+.venv
+.git
+backend/static
+frontend/dist
+.dockerignore
+docker-compose.yml
+Dockerfile
